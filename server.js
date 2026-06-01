@@ -9,7 +9,8 @@ const app  = express();
 const PORT = process.env.PORT || 3000;
 
 // ─── Config ───────────────────────────────────────────────────────────────────
-const SERP_API_KEY   = process.env.SERP_API_KEY;
+const SERP_API_KEY = process.env.SERP_API_KEY;
+console.log("SERP_API_KEY present:", !!SERP_API_KEY, "length:", (SERP_API_KEY||"").length);
 const CLAUDE_API_KEY = process.env.CLAUDE_API_KEY;
 const CLAUDE_MODEL   = "claude-sonnet-4-20250514";
 
