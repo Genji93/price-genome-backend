@@ -1,6 +1,4 @@
-// Price Genome Backend — Proxy SerpAPI + Claude
-// Déployé sur Railway — aucune clé API exposée côté extension
-
+// Price Genome Backend v2 — Google Lens + Shopping
 const express = require("express");
 const cors    = require("cors");
 const fetch   = require("node-fetch");
@@ -8,129 +6,73 @@ const fetch   = require("node-fetch");
 const app  = express();
 const PORT = process.env.PORT || 3000;
 
-// ─── Config ───────────────────────────────────────────────────────────────────
-const SERP_API_KEY = process.env.SERP_API_KEY;
-console.log("SERP_API_KEY present:", !!SERP_API_KEY, "length:", (SERP_API_KEY||"").length);
+const SERP_API_KEY   = process.env.SERP_API_KEY;
 const CLAUDE_API_KEY = process.env.CLAUDE_API_KEY;
 const CLAUDE_MODEL   = "claude-sonnet-4-20250514";
+const API_SECRET     = process.env.API_SECRET || null;
 
-// Optionnel : clé secrète pour éviter les abus (simple token)
-const API_SECRET = process.env.API_SECRET || null;
-
-// ─── Middleware ───────────────────────────────────────────────────────────────
-app.use(cors({ origin: "*" })); // Extensions Chrome peuvent appeler
+app.use(cors({ origin: "*" }));
 app.use(express.json());
 
-// Auth simple si API_SECRET est défini
+// ─── Auth ─────────────────────────────────────────────────────────────────────
 function checkAuth(req, res, next) {
   if (!API_SECRET) return next();
   const token = req.headers["x-api-secret"] || req.query.secret;
-  if (token !== API_SECRET) {
-    return res.status(401).json({ error: "Non autorisé" });
-  }
+  if (token !== API_SECRET) return res.status(401).json({ error: "Non autorisé" });
   next();
 }
 
-// ─── Rate limiting simple (en mémoire) ───────────────────────────────────────
+// ─── Rate limiting ────────────────────────────────────────────────────────────
 const requestCounts = new Map();
-const RATE_LIMIT = 50; // max 50 requêtes/heure par IP
-const RATE_WINDOW = 60 * 60 * 1000; // 1 heure
-
 function rateLimit(req, res, next) {
-  const ip = req.ip || req.connection.remoteAddress;
+  const ip = req.ip || "unknown";
   const now = Date.now();
-  const entry = requestCounts.get(ip) || { count: 0, reset: now + RATE_WINDOW };
-
-  if (now > entry.reset) {
-    entry.count = 0;
-    entry.reset = now + RATE_WINDOW;
-  }
-
+  const entry = requestCounts.get(ip) || { count: 0, reset: now + 3600000 };
+  if (now > entry.reset) { entry.count = 0; entry.reset = now + 3600000; }
   entry.count++;
   requestCounts.set(ip, entry);
-
-  if (entry.count > RATE_LIMIT) {
-    return res.status(429).json({ error: "Trop de requêtes — réessayez dans 1h" });
-  }
+  if (entry.count > 100) return res.status(429).json({ error: "Trop de requêtes" });
   next();
 }
 
-// ─── Route : santé ────────────────────────────────────────────────────────────
+// ─── Santé ────────────────────────────────────────────────────────────────────
 app.get("/", (req, res) => {
-  res.json({
-    name: "Price Genome API",
-    version: "1.0.0",
-    status: "ok",
-    serpapi: !!SERP_API_KEY,
-    claude: !!CLAUDE_API_KEY,
-  });
+  res.json({ name: "Price Genome API", version: "2.0.0", status: "ok",
+    serpapi: !!SERP_API_KEY, claude: !!CLAUDE_API_KEY });
 });
 
-// ─── Route : recherche alternatives ──────────────────────────────────────────
+// ─── Route principale : Lens d'abord, Shopping en fallback ───────────────────
 // POST /search
-// Body: { title, price, size?, color? }
+// Body: { title, price, imageUrl?, size?, color? }
 app.post("/search", checkAuth, rateLimit, async (req, res) => {
-  const { title, price, size, color } = req.body;
+  const { title, price, imageUrl, size, color } = req.body;
 
-  if (!title) {
-    return res.status(400).json({ error: "Paramètre 'title' requis" });
-  }
-  if (!SERP_API_KEY) {
-    return res.status(503).json({ error: "SERP_API_KEY non configurée" });
-  }
+  if (!SERP_API_KEY) return res.status(503).json({ error: "SERP_API_KEY non configurée" });
+  if (!title && !imageUrl) return res.status(400).json({ error: "title ou imageUrl requis" });
 
   try {
-    // Construire la requête
-    const cleanTitle = title
-      .replace(/[™®]/g, "")
-      .replace(/\b(pro|ultra|elite|gold|luxe|premium)\b/gi, "")
-      .trim()
-      .slice(0, 80);
+    let results = [];
+    let method = "shopping";
 
-    const filters = [size && `taille ${size}`, color].filter(Boolean).join(" ");
-    const query = filters ? `${cleanTitle} ${filters}` : cleanTitle;
-
-    const url = new URL("https://serpapi.com/search.json");
-    url.searchParams.set("engine", "google_shopping");
-    url.searchParams.set("q", query);
-    url.searchParams.set("gl", "fr");
-    url.searchParams.set("hl", "fr");
-    url.searchParams.set("api_key", SERP_API_KEY);
-
-    const serpRes = await fetch(url.toString());
-    if (!serpRes.ok) {
-      throw new Error(`SerpAPI error: ${serpRes.status}`);
+    // 1. Essayer Google Lens si on a une image
+    if (imageUrl) {
+      try {
+        results = await searchByLens(imageUrl, price, size);
+        if (results.length >= 2) {
+          method = "lens";
+        }
+      } catch(e) {
+        console.warn("Lens failed, fallback to shopping:", e.message);
+      }
     }
 
-    const data = await serpRes.json();
-    const items = (data.shopping_results || []).slice(0, 12);
-
-    // Filtrer par taille si fournie
-    let results = items;
-    if (size) {
-      const sizeStr = String(size).toLowerCase();
-      const filtered = items.filter(item => {
-        const text = ((item.title || "") + " " + (item.snippet || "")).toLowerCase();
-        return text.includes(sizeStr);
-      });
-      if (filtered.length >= 2) results = filtered;
+    // 2. Fallback Google Shopping si Lens n'a rien trouvé
+    if (results.length < 2 && title) {
+      results = await searchByShopping(title, price, size, color);
+      method = "shopping";
     }
 
-    // Parser et trier par prix
-    const parsed = results
-      .map(item => ({
-        title:     item.title,
-        price:     parsePrice(item.price),
-        priceRaw:  item.price,
-        source:    item.source,
-        link:      item.link,
-        thumbnail: item.thumbnail,
-      }))
-      .filter(i => i.price && i.price > 0 && (!price || i.price < price * 2))
-      .sort((a, b) => a.price - b.price)
-      .slice(0, 6);
-
-    res.json({ success: true, results: parsed, query });
+    res.json({ success: true, results, method });
 
   } catch(err) {
     console.error("Search error:", err.message);
@@ -138,59 +80,116 @@ app.post("/search", checkAuth, rateLimit, async (req, res) => {
   }
 });
 
-// ─── Route : analyse IA description ──────────────────────────────────────────
-// POST /analyze
-// Body: { title, description, priceRaw, isShopify, bodyTextSample }
+// ─── Google Lens ──────────────────────────────────────────────────────────────
+async function searchByLens(imageUrl, price, size) {
+  const url = new URL("https://serpapi.com/search.json");
+  url.searchParams.set("engine", "google_lens");
+  url.searchParams.set("url", imageUrl);
+  url.searchParams.set("api_key", SERP_API_KEY);
+
+  const res = await fetch(url.toString());
+  if (!res.ok) throw new Error(`Lens API: ${res.status}`);
+  const data = await res.json();
+
+  // Google Lens retourne visual_matches
+  const matches = data.visual_matches || [];
+
+  return matches
+    .filter(m => m.price) // garder uniquement ceux avec un prix
+    .map(m => ({
+      title:     m.title,
+      price:     parsePrice(m.price?.value || m.price),
+      priceRaw:  m.price?.value || m.price,
+      source:    m.source,
+      link:      m.link,
+      thumbnail: m.thumbnail,
+    }))
+    .filter(i => {
+      if (!i.price || i.price <= 0) return false;
+      // Filtrer par taille si fournie
+      if (size) {
+        const txt = (i.title || "").toLowerCase();
+        if (!txt.includes(String(size).toLowerCase())) return false;
+      }
+      // Garder uniquement les produits moins chers ou similaires
+      if (price && i.price > price * 1.1) return false;
+      return true;
+    })
+    .sort((a, b) => a.price - b.price)
+    .slice(0, 6);
+}
+
+// ─── Google Shopping (fallback) ───────────────────────────────────────────────
+async function searchByShopping(title, price, size, color) {
+  const cleanTitle = title
+    .replace(/[™®]/g, "")
+    .replace(/\b(pro|ultra|elite|gold|luxe|premium)\b/gi, "")
+    .trim()
+    .slice(0, 80);
+
+  const filters = [size && `taille ${size}`, color].filter(Boolean).join(" ");
+  const query = filters ? `${cleanTitle} ${filters}` : cleanTitle;
+
+  const url = new URL("https://serpapi.com/search.json");
+  url.searchParams.set("engine", "google_shopping");
+  url.searchParams.set("q", query);
+  url.searchParams.set("gl", "fr");
+  url.searchParams.set("hl", "fr");
+  url.searchParams.set("api_key", SERP_API_KEY);
+
+  const res = await fetch(url.toString());
+  if (!res.ok) throw new Error(`Shopping API: ${res.status}`);
+  const data = await res.json();
+
+  let items = (data.shopping_results || []).slice(0, 12);
+
+  if (size) {
+    const filtered = items.filter(i =>
+      ((i.title||"") + " " + (i.snippet||"")).toLowerCase().includes(String(size).toLowerCase())
+    );
+    if (filtered.length >= 2) items = filtered;
+  }
+
+  return items
+    .map(i => ({
+      title:     i.title,
+      price:     parsePrice(i.price),
+      priceRaw:  i.price,
+      source:    i.source,
+      link:      i.link,
+      thumbnail: i.thumbnail,
+    }))
+    .filter(i => i.price && i.price > 0 && (!price || i.price < price * 2))
+    .sort((a, b) => a.price - b.price)
+    .slice(0, 6);
+}
+
+// ─── Analyse IA ───────────────────────────────────────────────────────────────
 app.post("/analyze", checkAuth, rateLimit, async (req, res) => {
   const { title, description, priceRaw, isShopify, bodyTextSample } = req.body;
-
-  if (!CLAUDE_API_KEY) {
-    return res.status(503).json({ error: "CLAUDE_API_KEY non configurée" });
-  }
+  if (!CLAUDE_API_KEY) return res.status(503).json({ error: "CLAUDE_API_KEY non configurée" });
 
   try {
     const prompt = `Analyse cette fiche produit e-commerce. Réponds UNIQUEMENT en JSON valide sans markdown.
-
 Titre : ${title || ""}
 Prix : ${priceRaw || "?"}
 CMS : ${isShopify ? "Shopify" : "autre"}
 Description : ${(description || "").slice(0, 600)}
-Extrait page : ${(bodyTextSample || "").slice(0, 400)}
+Extrait : ${(bodyTextSample || "").slice(0, 400)}
 
-{
-  "isGeneric": true/false,
-  "genericScore": 0-10,
-  "hasTypicalDSLayout": true/false,
-  "reason": "1-2 phrases",
-  "flags": ["flag1"]
-}`;
+{"isGeneric":true/false,"genericScore":0-10,"hasTypicalDSLayout":true/false,"reason":"1-2 phrases","flags":["flag1"]}`;
 
-    const claudeRes = await fetch("https://api.anthropic.com/v1/messages", {
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": CLAUDE_API_KEY,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: CLAUDE_MODEL,
-        max_tokens: 300,
-        messages: [{ role: "user", content: prompt }],
-      }),
+      headers: { "Content-Type":"application/json", "x-api-key":CLAUDE_API_KEY, "anthropic-version":"2023-06-01" },
+      body: JSON.stringify({ model:CLAUDE_MODEL, max_tokens:300, messages:[{role:"user",content:prompt}] }),
     });
-
-    if (!claudeRes.ok) throw new Error(`Claude error: ${claudeRes.status}`);
-    const data = await claudeRes.json();
-
+    if (!r.ok) throw new Error(`Claude: ${r.status}`);
+    const data = await r.json();
     try {
-      const text = data.content[0].text.replace(/```json|```/g, "").trim();
-      res.json({ success: true, verdict: JSON.parse(text) });
-    } catch(e) {
-      res.json({ success: true, verdict: null });
-    }
-
+      res.json({ success:true, verdict: JSON.parse(data.content[0].text.replace(/```json|```/g,"").trim()) });
+    } catch(e) { res.json({ success:true, verdict:null }); }
   } catch(err) {
-    console.error("Analyze error:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -198,13 +197,13 @@ Extrait page : ${(bodyTextSample || "").slice(0, 400)}
 // ─── Utils ────────────────────────────────────────────────────────────────────
 function parsePrice(str) {
   if (!str) return null;
-  const n = parseFloat(str.replace(/[^0-9,.]/g, "").replace(",", "."));
+  if (typeof str === "number") return str;
+  const n = parseFloat(String(str).replace(/[^0-9,.]/g,"").replace(",","."));
   return isNaN(n) ? null : n;
 }
 
-// ─── Start ────────────────────────────────────────────────────────────────────
 app.listen(PORT, () => {
-  console.log(`Price Genome API running on port ${PORT}`);
+  console.log(`Price Genome API v2 running on port ${PORT}`);
   console.log(`SerpAPI: ${SERP_API_KEY ? "✓" : "✗ manquant"}`);
-  console.log(`Claude:  ${CLAUDE_API_KEY ? "✓" : "✗ non configuré (optionnel)"}`);
+  console.log(`Claude:  ${CLAUDE_API_KEY ? "✓" : "✗ (optionnel)"}`);
 });
